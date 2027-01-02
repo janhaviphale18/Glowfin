@@ -2074,6 +2074,28 @@ def test_js_barrel_with_an_outside_export_still_links_its_own_names(tmp_path: Pa
     assert _js_link(tmp_path, files, _USE) == "src/ui/button.ts"
 
 
+@pytest.mark.parametrize("module", ["@acme/core", "@/core/button"])
+def test_js_barrel_of_the_repositorys_own_package_keeps_its_links(
+    tmp_path: Path, module: str
+) -> None:
+    files = {
+        "packages/core/src/button.ts": _BUTTON,
+        "src/ui/index.ts": f"export * from '{module}';\nexport const VERSION = () => 1;\n",
+    }
+    assert _js_link(tmp_path, files, _USE) == "packages/core/src/button.ts"
+
+
+def test_js_call_on_an_exported_object_links_behind_an_outside_export(tmp_path: Path) -> None:
+    files = {
+        "src/ui/api.ts": (
+            "class Api {\n  fetchAll() {\n    return 1;\n  }\n}\nexport const api = new Api();\n"
+        ),
+        "src/ui/index.ts": "export * from './api';\nexport * from '@preact/signals-core';\n",
+    }
+    app = "import { api } from './ui';\nexport const main = () => api.fetchAll();\n"
+    assert _js_link(tmp_path, files, app, "fetchAll") == "src/ui/api.ts"
+
+
 def test_js_method_in_the_calling_file_does_not_stop_a_barrel_link(tmp_path: Path) -> None:
     files = {**_BUTTONS, "src/ui/index.ts": "export * from './button';\n"}
     app = (

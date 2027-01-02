@@ -856,8 +856,8 @@ class SymbolTable:
             defs, left = self._js_export_cache[key]
             found += defs
             outside = outside or left
-        if not found:
-            return outside, None
+        if not found:  # `api.run()` on an exported object may still be linked as usual
+            return outside and not ref.qualifier, None
         if ref.qualifier and original:  # a method of the imported class
             found = [
                 member
@@ -900,8 +900,9 @@ class SymbolTable:
         outside = False
         for module, original in sources:
             targets = self.imported_files(module, "", file)
-            # Another project's package, or one that can't be placed in this repository.
-            if not targets and not module.startswith("."):
+            # Only another project's package: an empty set is this repository's own code (a
+            # workspace package, a path alias) that can't be placed.
+            if targets is None and not module.startswith("."):
                 outside = True
             for target in sorted(targets or ()):
                 defs, left = self._js_exports(target, original, local, seen)
