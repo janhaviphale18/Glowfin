@@ -3,6 +3,7 @@
 
 import type {
   AnswerView,
+  AskError,
   Citation,
   Grounding,
   Repo,
@@ -157,6 +158,23 @@ export function fromStored(message: StoredMessage): AnswerView {
     feedback: meta.feedback?.rating ?? null,
     commit: meta.commit ?? null,
     dropped: meta.dropped ?? 0,
+  };
+}
+
+export function fromStoredWithFailure(
+  message: StoredMessage,
+  failure: { messageId: number; error: AskError; deep: boolean } | undefined,
+): AnswerView {
+  const answer = fromStored(message);
+  if (
+    message.role !== "assistant" ||
+    !failure ||
+    failure.messageId !== message.id
+  )
+    return answer;
+  return {
+    ...answer,
+    failedRetry: { error: failure.error, deep: failure.deep },
   };
 }
 

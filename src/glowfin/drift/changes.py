@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 
 
 PREVIOUS_RELEASE = "previous-release"
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 class ChangeError(ValueError):
@@ -206,6 +207,105 @@ class Change:
         return commit is None or commit in self.commits
 
 
+@dataclass(frozen=True)
+class ChangedFile:
+    """Paths on either side of a PR diff. A missing path means the file didn't exist there.
+
+    Each hunk pairs the old and new line ranges, numbered from 1. An insertion has an
+    empty old range and a deletion an empty new range.
+    """
+
+    old_path: str | None
+    new_path: str | None
+    hunks: tuple[tuple[range, range], ...]
+
+
+def _git(root: str | Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        raise ChangeError(result.stderr.strip() or f"git {' '.join(args)} failed")
+    return result.stdout
+
+
+def repo_root(root: str | Path) -> Path:
+    """The top-level directory of the Git repository containing ``root``."""
+    return Path(_git(root, "rev-parse", "--show-toplevel").strip())
+
+
+def merge_base(root: str | Path, ref: str) -> str:
+    """The commit on the old side of a three-dot diff."""
+    return _git(root, "merge-base", "--", ref, "HEAD").strip()
+
+
+def _line_range(start: str, count: str | None) -> range:
+    # Git omits the count for a single line. A zero count marks a gap after start.
+    first = int(start)
+    return range(first, first + int(count or "1"))
+
+
+def pr_changes(root: str | Path, base: str) -> list[ChangedFile]:
+    """Compare the merge base with HEAD, ignoring the index and working tree."""
+    diff = _git(
+        root,
+        "diff",
+        "--raw",
+        "-z",
+        "--patch",
+        "-U0",
+        "--find-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--end-of-options",
+        f"{base}...HEAD",
+        "--",
+    )
+    if not diff:
+        return []
+
+    # Git emits the NUL-separated raw records first, then patches in the same order.
+    # A typechange (e.g. file -> symlink) emits one raw "T" record and two patch sections
+    # (a delete of the old mode followed by an add of the new mode).
+    raw, _, patches = diff.partition("\0\0")
+    fields = iter(raw.split("\0"))
+    records: list[tuple[str, str | None, str | None]] = []
+    for header in fields:
+        status = header.split()[-1][0]
+        path = next(fields)
+        old_path = None if status == "A" else path
+        new_path = None if status == "D" else path
+        if status == "R":
+            new_path = next(fields)
+        records.append((status, old_path, new_path))
+
+    sections = patches.split("\ndiff --git ") if patches else []
+    expected = sum(2 if status == "T" else 1 for status, _, _ in records)
+    if len(sections) != expected:
+        raise ChangeError("Could not match changed files to their diffs.")
+    section_iter = iter(sections)
+    changes = []
+    for status, old_path, new_path in records:
+        count = 2 if status == "T" else 1
+        hunks = []
+        for _ in range(count):
+            patch = next(section_iter)
+            for line in patch.split("\n"):
+                match = HUNK_RE.match(line)
+                if match:
+                    old = _line_range(match[1], match[2])
+                    new = _line_range(match[3], match[4])
+                    hunks.append((old, new))
+        changes.append(ChangedFile(old_path, new_path, tuple(hunks)))
+    return changes
+
+
 def _words_and_paths_at_ref(root: Path, ref: str) -> tuple[frozenset[bytes], frozenset[str]]:
     """Words and paths of the code at ``ref`` (non-doc files, vendor included)."""
     try:
@@ -282,41 +382,29 @@ def changes_since(root: str | Path, ref: str) -> Change:
     """What changed between ``ref`` and the working tree (committed, staged, unstaged, new)."""
     root = Path(root)
 
-    def git(*args: str) -> str:
-        result = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if result.returncode != 0:
-            raise ChangeError(result.stderr.strip() or f"git {' '.join(args)} failed")
-        return result.stdout
-
     if ref == PREVIOUS_RELEASE:
         try:
-            ref = git("describe", "--tags", "--abbrev=0", "HEAD^").strip()
+            ref = _git(root, "describe", "--tags", "--abbrev=0", "HEAD^").strip()
         except ChangeError:
             raise ChangeError(
                 "No earlier release tag to compare with (fetch the tags: in GitHub Actions, "
                 "actions/checkout with fetch-depth 0)."
             ) from None
-    base = git("merge-base", ref, "HEAD").strip() or ref
+    base = merge_base(root, ref) or ref
     # Without rename detection a moved file is listed under both names, so a link to its old
     # name counts as touched.
-    files = set(git("diff", "--name-only", "--no-renames", "-z", base).split("\0"))
-    files |= set(git("ls-files", "--others", "--exclude-standard", "-z").split("\0"))
-    new = set(git("rev-list", f"{base}..HEAD").split())
+    files = set(_git(root, "diff", "--name-only", "--no-renames", "-z", base).split("\0"))
+    files |= set(_git(root, "ls-files", "--others", "--exclude-standard", "-z").split("\0"))
+    new = set(_git(root, "rev-list", f"{base}..HEAD").split())
     commits = set()
-    for line in git("rev-list", "--first-parent", "--parents", f"{base}..HEAD").splitlines():
+    for line in _git(root, "rev-list", "--first-parent", "--parents", f"{base}..HEAD").splitlines():
         commit, *parents = line.split()
         merged = parents[1:]
         if not merged or new.intersection(merged):  # else it only merges what the base has
             commits.add(commit)
     # Resolve names to commit ids so base == ref is detected by id, not by string.
-    ref_commit = git("rev-parse", ref).strip() or ref
-    base_commit = git("rev-parse", base).strip() or base
+    ref_commit = _git(root, "rev-parse", ref).strip() or ref
+    base_commit = _git(root, "rev-parse", base).strip() or base
     return Change(
         frozenset(files - {""}),
         frozenset(commits),
