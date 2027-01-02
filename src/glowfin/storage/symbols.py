@@ -354,7 +354,7 @@ class SymbolTable:
         self.by_file: dict[str, list[DefRow]] = defaultdict(list)
         self._dart_visible: dict[str, set[str]] = {}
         self._solidity_orders: dict[DefRow, list[DefRow]] = {}
-        self._js_export_cache: dict[tuple[str, str, str], list[DefRow]] = {}
+        self._js_export_cache: dict[tuple[str, str, str], tuple[list[DefRow], bool]] = {}
         self._dart_libs: dict[str, list[str]] = defaultdict(list)
         for d in defs:
             if (
@@ -580,8 +580,10 @@ class SymbolTable:
         family = _language_family(ref.file)
         if family == "elixir":
             return self._elixir_resolve(ref)
-        if family == "js" and (through := self._js_through_barrel(ref)) is not None:
-            return through
+        if family == "js":
+            settled, target = self._js_through_barrel(ref)
+            if settled:
+                return target
         candidates = _same_language(self.by_name.get(ref.name, []), ref.file)
         if family == "dart" and len(candidates) > 1:
             candidates = prefer_dart_classes(candidates)
@@ -811,29 +813,38 @@ class SymbolTable:
             return None  # other packages only as `pkg.Name`
         return candidates[0] if len(candidates) == 1 else None
 
-    def _js_through_barrel(self, ref: RefRow) -> DefRow | None:
+    def _js_through_barrel(self, ref: RefRow) -> tuple[bool, DefRow | None]:
         """A JS/TS call on a name imported from a barrel file (an `index.ts` with `export ... from`
-        lines): the definition those lines lead to, or ``None`` to link the call as usual."""
+        lines). The flag says whether those lines settle the call: they lead to one definition, or
+        they pass the name on to another project's code. Otherwise the call is linked as usual."""
         root, _, rest = ref.qualifier.partition(".")
         local = root or ref.name
         bound = self.imports.get(ref.file, {}).get(local)
         if bound is None or rest:
-            return None
+            return False, None
         module, original = bound
         if not ref.qualifier:
-            own = any(d.file == ref.file for d in self.by_name.get(ref.name, ()))
+            own = any(
+                d.file == ref.file and d.kind != "method"  # a bare call never reaches a method
+                for d in self.by_name.get(ref.name, ())
+            )
             if own or not original:  # a definition here wins; `import * as ns` can't be called
-                return None
+                return False, None
         # `ns.run()` after `import * as ns` names `run`; `Button.create()` names `Button`.
         name = original or ref.name
         found: list[DefRow] = []
+        outside = False
         for file in sorted(self.imported_files(module, "", ref.file) or ()):
             if not any(key.startswith("export ") for key in self.imports.get(file, {})):
                 continue
             key = (file, name, local)
             if key not in self._js_export_cache:  # a large barrel is walked once per name
                 self._js_export_cache[key] = self._js_exports(file, name, local, set())
-            found += self._js_export_cache[key]
+            defs, left = self._js_export_cache[key]
+            found += defs
+            outside = outside or left
+        if not found:
+            return outside, None
         if ref.qualifier and original:  # a method of the imported class
             found = [
                 member
@@ -841,16 +852,19 @@ class SymbolTable:
                 for member in self.by_file[d.file]
                 if member.name == ref.name and member.parent == d.name
             ]
-        found = first_overloads(list(dict.fromkeys(found)))
-        return found[0] if len(found) == 1 else None
+        found = list(dict.fromkeys(found))
+        # TypeScript lets a type and a function share a name; a call means the function.
+        found = first_overloads([d for d in found if d.kind not in {"type", "interface"}] or found)
+        return (True, found[0]) if len(found) == 1 else (False, None)
 
     def _js_exports(
         self, file: str, name: str, local: str, seen: set[tuple[str, str]]
-    ) -> list[DefRow]:
-        """The definitions ``file`` exports as ``name``, following its re-exports. A default
-        export is matched by ``local``, the name it was last called."""
+    ) -> tuple[list[DefRow], bool]:
+        """The definitions ``file`` exports as ``name``, following its re-exports, and whether one
+        of them leads to another project's code. A default export is matched by ``local``, the
+        name it was last called."""
         if (file, name) in seen:  # barrels that re-export each other
-            return []
+            return [], False
         seen.add((file, name))
         if name != "default":
             local = name
@@ -865,16 +879,24 @@ class SymbolTable:
                 if d.name == local and not d.parent and d.kind != "method"
             ]
             if own:
-                return own
+                return own, False
             if name == "default":  # `export * from` never passes a default export on
-                return []
+                return [], False
             sources = [(m, name) for key, (m, _) in bound.items() if key.startswith("export * ")]
-        return [
-            d
-            for module, original in sources
-            for target in sorted(self.imported_files(module, "", file) or ())
-            for d in self._js_exports(target, original, local, seen)
-        ]
+        found: list[DefRow] = []
+        outside = False
+        for module, original in sources:
+            targets = self.imported_files(module, "", file)
+            # Another project's package, or one that can't be placed in this repository.
+            if not targets and not module.startswith("."):
+                outside = True
+            for target in sorted(targets or ()):
+                defs, left = self._js_exports(target, original, local, seen)
+                found += defs
+                outside = outside or left
+        # A file that imports the name itself may `export { name }`, which the usual linking
+        # follows.
+        return found, outside and name not in bound
 
     def _solidity_resolve(self, ref: RefRow) -> DefRow | None:
         """What `f()`, `super.f()` or `IERC20.f()` (a call on a variable of that type) reaches: a

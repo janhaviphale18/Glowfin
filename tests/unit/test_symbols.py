@@ -2046,3 +2046,60 @@ def test_js_named_re_export_wins_over_a_private_function_of_the_barrel(tmp_path:
     barrel = "export { renderButton } from './button';\nfunction renderButton() {}\n"
     files = {**_BUTTONS, "src/ui/index.ts": barrel}
     assert _js_link(tmp_path, files, _USE) == "src/ui/button.ts"
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    [
+        "export * from '@preact/signals-core';\n",
+        "export { renderButton } from '@preact/signals-core';\n",
+        "export * from './inner';\n",
+    ],
+)
+def test_js_barrel_leaves_a_name_from_an_outside_package_unlinked(
+    tmp_path: Path, barrel: str
+) -> None:
+    files = {
+        # The only `renderButton` here, and not the one the barrel passes on.
+        "src/legacy/button.ts": _BUTTON,
+        "src/ui/inner.ts": "export * from '@preact/signals-core';\n",
+        "src/ui/index.ts": barrel,
+    }
+    assert _js_link(tmp_path, files, _USE) is None
+
+
+def test_js_barrel_with_an_outside_export_still_links_its_own_names(tmp_path: Path) -> None:
+    barrel = "export * from '@preact/signals-core';\nexport * from './button';\n"
+    files = {**_BUTTONS, "src/ui/index.ts": barrel}
+    assert _js_link(tmp_path, files, _USE) == "src/ui/button.ts"
+
+
+def test_js_method_in_the_calling_file_does_not_stop_a_barrel_link(tmp_path: Path) -> None:
+    files = {**_BUTTONS, "src/ui/index.ts": "export * from './button';\n"}
+    app = (
+        "import { renderButton } from './ui';\n"
+        "export class View {\n"
+        "  renderButton() {\n"
+        "    return renderButton('ok');\n"
+        "  }\n"
+        "}\n"
+    )
+    assert _js_link(tmp_path, files, app) == "src/ui/button.ts"
+
+
+@pytest.mark.parametrize(
+    "barrel",
+    ["export * from './button';\n", "export * from './types';\nexport * from './button';\n"],
+)
+def test_js_barrel_picks_the_function_over_a_type_of_the_same_name(
+    tmp_path: Path, barrel: str
+) -> None:
+    alias = "export type renderButton = (label: string) => string;\n"
+    shape = "export interface renderButton {\n  label: string;\n}\n"
+    files = {
+        **_BUTTONS,
+        "src/ui/button.ts": _BUTTON if "types" in barrel else alias + _BUTTON,
+        "src/ui/types.ts": shape,
+        "src/ui/index.ts": barrel,
+    }
+    assert _js_link(tmp_path, files, _USE) == "src/ui/button.ts"
